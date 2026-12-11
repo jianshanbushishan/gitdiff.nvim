@@ -23,7 +23,6 @@ local state = {
   source_winid = nil,
   compare_bufnr = nil,
   compare_winid = nil,
-  temp_file = nil,
   active = false,
   visible = false,
   mode = nil, -- "git" | "file"
@@ -45,12 +44,6 @@ local commands = {
   diff_on = "silent! diffthis",
   diff_off = "silent! diffoff!",
   no_diff = "setlocal nodiff",
-}
-
-local git_commands = {
-  inside_work_tree = { "git", "rev-parse", "--is-inside-work-tree" },
-  show_toplevel = { "git", "rev-parse", "--show-toplevel" },
-  show_head = { "git", "show" },
 }
 
 local mouse_scroll_mappings = {
@@ -76,19 +69,6 @@ local function is_valid_buf(bufnr)
   return bufnr ~= nil and vim.api.nvim_buf_is_valid(bufnr)
 end
 
---- Check if the current buffer is inside a Git work tree
----@return boolean
-local function is_in_git_repo()
-  local filepath = vim.api.nvim_buf_get_name(0)
-  if filepath == "" then
-    return false
-  end
-
-  local dir = vim.fn.fnamemodify(filepath, ":h")
-  local result = vim.system(git_commands.inside_work_tree, { cwd = dir, text = true }):wait()
-  return result.code == 0 and vim.trim(result.stdout or "") == "true"
-end
-
 ---@param bufnr integer
 ---@return string|nil
 local function get_buf_path(bufnr)
@@ -100,66 +80,26 @@ local function get_buf_path(bufnr)
   return filepath
 end
 
----@param filepath string
----@return string
-local function get_parent_dir(filepath)
-  return vim.fn.fnamemodify(filepath, ":h")
-end
-
----@param cwd string
----@param args string[]
----@return vim.SystemCompleted
-local function run_git(cwd, args)
-  return vim.system(args, { cwd = cwd, text = true }):wait()
-end
-
----@param filepath string
----@return string|nil
-local function get_git_repo_root(filepath)
-  local result = run_git(get_parent_dir(filepath), git_commands.show_toplevel)
-  if result.code ~= 0 then
-    return nil
-  end
-
-  local root = vim.trim(result.stdout or "")
-  if root == "" then
-    return nil
-  end
-
-  return root
-end
-
----@param filepath string
----@param base string
----@return string
-local function make_relative_path(filepath, base)
-  return vim.fs.relpath(base, filepath):gsub("\\", "/")
-end
-
 --- Get the content of the current file at HEAD
 ---@return string|nil content
 local function get_git_head_content()
-  if not is_in_git_repo() then
-    vim.notify("[gitdiff] 当前文件不在 Git 仓库中", vim.log.levels.ERROR)
-    return nil
-  end
-
   local filepath = get_buf_path(0)
   if not filepath then
+    vim.notify("[gitdiff] 当前缓冲区没有关联文件", vim.log.levels.ERROR)
     return nil
   end
 
-  local repo_root = get_git_repo_root(filepath)
-  if not repo_root then
-    vim.notify("[gitdiff] 无法获取 Git 仓库根目录", vim.log.levels.ERROR)
-    return nil
-  end
-
-  local rel_path = make_relative_path(filepath, repo_root)
-  local result = run_git(repo_root, { git_commands.show_head[1], git_commands.show_head[2], "HEAD:" .. rel_path })
+  local dir = vim.fs.dirname(filepath)
+  local filename = vim.fs.basename(filepath)
+  local result = vim.system({ "git", "show", "HEAD:./" .. filename }, { cwd = dir, text = true }):wait()
 
   if result.code ~= 0 then
-    vim.notify("[gitdiff] 无法执行 git show", vim.log.levels.ERROR)
+    local stderr = (result.stderr or ""):lower()
+    if stderr:find("not a git repository", 1, true) then
+      vim.notify("[gitdiff] 当前文件不在 Git 仓库中", vim.log.levels.ERROR)
+    else
+      vim.notify("[gitdiff] 无法获取 HEAD 版本内容", vim.log.levels.ERROR)
+    end
     return nil
   end
 
@@ -186,7 +126,6 @@ local function reset_state()
   state.source_winid = nil
   state.compare_bufnr = nil
   state.compare_winid = nil
-  state.temp_file = nil
   state.active = false
   state.visible = false
   state.mode = nil
@@ -310,7 +249,7 @@ local function clear_mouse_scroll_mappings(bufnr)
   end
 
   for _, mapping in ipairs(mouse_scroll_mappings) do
-    pcall(vim.keymap.del, "n", mapping.lhs, { buffer = bufnr })
+    pcall(vim.keymap.del, "n", mapping.lhs, { buf = bufnr })
   end
 end
 
@@ -320,7 +259,7 @@ local function set_mouse_scroll_mappings(bufnr)
     vim.keymap.set("n", mapping.lhs, function()
       scroll_hovered_diff_win(mapping.keys)
     end, {
-      buffer = bufnr,
+      buf = bufnr,
       silent = true,
       desc = "gitdiff hovered mouse scroll",
     })
@@ -343,38 +282,14 @@ local function set_active_session(source_bufnr, source_winid, compare_bufnr, com
   state.mode = mode
 end
 
-local function cleanup_temp_file()
-  if state.temp_file and type(state.temp_file) == "string" and vim.fn.filereadable(state.temp_file) == 1 then
-    os.remove(state.temp_file)
-  end
-end
-
 ---@param compare_bufnr integer
 local function configure_git_compare_buffer(compare_bufnr)
+  vim.api.nvim_set_option_value("buftype", "nofile", { buf = compare_bufnr })
+  vim.api.nvim_set_option_value("bufhidden", "hide", { buf = compare_bufnr })
+  vim.api.nvim_set_option_value("swapfile", false, { buf = compare_bufnr })
   vim.api.nvim_set_option_value("readonly", true, { buf = compare_bufnr })
   vim.api.nvim_set_option_value("modifiable", false, { buf = compare_bufnr })
   vim.api.nvim_set_option_value("buflisted", false, { buf = compare_bufnr })
-end
-
----@param source_bufnr integer
----@param content string
----@return string|nil
-local function write_temp_file(source_bufnr, content)
-  local filepath = vim.api.nvim_buf_get_name(source_bufnr)
-  local ext = vim.fn.fnamemodify(filepath, ":e")
-  local tmp = os.tmpname()
-  if ext ~= "" then
-    tmp = tmp .. "." .. ext
-  end
-
-  local f = io.open(tmp, "wb")
-  if not f then
-    vim.notify("[gitdiff] 无法创建临时文件", vim.log.levels.ERROR)
-    return nil
-  end
-  f:write(content)
-  f:close()
-  return tmp
 end
 
 ---@param win integer
@@ -495,7 +410,6 @@ close_session = function()
     pcall(vim.api.nvim_buf_delete, compare_bufnr, { force = true })
   end
 
-  cleanup_temp_file()
   reset_state()
   closing = false
 end
@@ -505,18 +419,23 @@ end
 ---@param compare_winid integer
 ---@return integer|nil
 local function open_git_compare_buffer(source_bufnr, content, compare_winid)
-  local tmp = write_temp_file(source_bufnr, content)
-  if not tmp then
-    pcall(vim.api.nvim_win_close, compare_winid, true)
-    return nil
-  end
+  local compare_bufnr = vim.api.nvim_create_buf(false, true)
+  local normalized_content = content:gsub("\r\n", "\n")
 
-  state.temp_file = tmp
-  vim.cmd("edit " .. vim.fn.fnameescape(tmp))
+  vim.api.nvim_set_option_value("buftype", "nofile", { buf = compare_bufnr })
+  vim.api.nvim_set_option_value("bufhidden", "hide", { buf = compare_bufnr })
+  vim.api.nvim_set_option_value("swapfile", false, { buf = compare_bufnr })
+  vim.api.nvim_set_option_value("buflisted", false, { buf = compare_bufnr })
 
-  local compare_bufnr = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_set_lines(compare_bufnr, 0, -1, false, normalized_content)
+
+  local source_name = vim.api.nvim_buf_get_name(source_bufnr)
+  local label = source_name ~= "" and vim.fs.basename(source_name) or tostring(source_bufnr)
+  pcall(vim.api.nvim_buf_set_name, compare_bufnr, "gitdiff://HEAD/" .. label)
+
   sync_compare_buffer_options(source_bufnr, compare_bufnr)
   configure_git_compare_buffer(compare_bufnr)
+  vim.api.nvim_win_set_buf(compare_winid, compare_bufnr)
   return compare_bufnr
 end
 
@@ -615,7 +534,29 @@ end
 --- List git-tracked files using the configured command
 ---@return string[]
 local function list_tracked_files()
-  local files = vim.fn.systemlist(config.list_files_cmd)
+  local cmd = config.list_files_cmd
+  if type(cmd) == "table" then
+    local result = vim.system(cmd, { text = true }):wait()
+    if result.code ~= 0 then
+      vim.notify("[gitdiff] 无法获取文件列表", vim.log.levels.ERROR)
+      return {}
+    end
+    return vim.split(result.stdout or "", "\r?\n", { trimempty = true })
+  end
+
+  if type(cmd) == "string" and not cmd:match("[|&;<>()$`\"']") then
+    local parts = vim.split(vim.trim(cmd), "%s+", { trimempty = true })
+    if #parts > 0 then
+      local result = vim.system(parts, { text = true }):wait()
+      if result.code ~= 0 then
+        vim.notify("[gitdiff] 无法获取文件列表", vim.log.levels.ERROR)
+        return {}
+      end
+      return vim.split(result.stdout or "", "\r?\n", { trimempty = true })
+    end
+  end
+
+  local files = vim.fn.systemlist(cmd)
   if vim.v.shell_error ~= 0 then
     vim.notify("[gitdiff] 无法获取文件列表", vim.log.levels.ERROR)
     return {}
@@ -680,7 +621,10 @@ function M.setup(opts)
     M.close_file_diff()
   end, { desc = "Close file diff session" })
 
+  local group = vim.api.nvim_create_augroup("gitdiff", { clear = true })
+
   vim.api.nvim_create_autocmd("BufEnter", {
+    group = group,
     callback = function(args)
       if not state.active or closing then
         return
@@ -706,8 +650,34 @@ function M.setup(opts)
     desc = "Suspend and resume gitdiff when buffer switches",
   })
 
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    group = group,
+    callback = function(args)
+      if state.active and not closing and args.buf == state.source_bufnr then
+        close_session()
+      end
+    end,
+    desc = "Close gitdiff session when source buffer is wiped",
+  })
+
+  vim.api.nvim_create_autocmd("SessionWritePre", {
+    group = group,
+    callback = function()
+      if not state.active or closing then
+        return
+      end
+      if state.mode == "git" then
+        close_session()
+      elseif state.visible then
+        suspend_session()
+      end
+    end,
+    desc = "Clean up transient gitdiff windows before writing session",
+  })
+
   if config.auto_cleanup then
     vim.api.nvim_create_autocmd("VimLeavePre", {
+      group = group,
       callback = function()
         close_session()
       end,
